@@ -10,6 +10,7 @@ quark_client.py —— 夸克网盘 API 的最小封装（仅标准库）
 所有请求都带 pc 端 cookie 与常规浏览器 UA；夸克对非浏览器 UA 比较敏感。
 """
 
+import html
 import json
 import time
 import urllib.error
@@ -137,7 +138,7 @@ class QuarkClient:
             for x in batch:
                 items.append({
                     "fid": x.get("fid"),
-                    "name": x.get("file_name") or "",
+                    "name": html.unescape(x.get("file_name") or ""),
                     "size": int(x.get("size") or 0),
                     "dir": bool(x.get("dir")),
                 })
@@ -212,7 +213,7 @@ class QuarkClient:
             for x in batch:
                 items.append({
                     "fid": x.get("fid"),
-                    "name": x.get("file_name") or "",
+                    "name": html.unescape(x.get("file_name") or ""),
                     "size": int(x.get("size") or 0),
                     "dir": bool(x.get("dir")),
                     "share_fid_token": x.get("share_fid_token") or "",

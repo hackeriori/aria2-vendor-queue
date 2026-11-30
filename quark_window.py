@@ -128,23 +128,42 @@ class WindowScheduler:
         return size >= 0 and size == expected
 
     def _inflight(self):
-        """aria2 里处于 active / waiting / paused 的文件名集合。"""
+        """aria2 里处于 active / waiting / paused 的文件名集合。
+        RPC 异常时直接抛出，避免本轮误判为空队列而重复入队。
+        """
         keys = ["gid", "status", "files"]
         names = {}
         for method, args in (("aria2.tellActive", (keys,)),
                              ("aria2.tellWaiting", (0, 1000, keys)),
                              ("aria2.tellStopped", (0, 1000, keys))):
-            try:
-                for t in self.rpc.call(method, *args):
-                    if t.get("status") not in ("active", "waiting", "paused"):
-                        continue
-                    for f in t.get("files") or []:
-                        p = f.get("path") or ""
-                        if p:
-                            names.setdefault(os.path.basename(p), []).append(t.get("gid"))
-            except Exception as e:
-                self.log("读取 aria2 任务列表失败: %s" % e)
+            for t in self.rpc.call(method, *args):
+                if t.get("status") not in ("active", "waiting", "paused"):
+                    continue
+                for f in t.get("files") or []:
+                    p = f.get("path") or ""
+                    if p:
+                        names.setdefault(os.path.basename(p), []).append(t.get("gid"))
         return names
+
+    def _clear_stopped_same_target(self, local_path):
+        """入队前清掉 aria2 tellStopped 里同目标路径的旧记录，防止重启时从 session 复活导致重复下载。"""
+        keys = ["gid", "status", "files"]
+        norm_target = os.path.normpath(local_path)
+        try:
+            stopped = self.rpc.call("aria2.tellStopped", 0, 1000, keys)
+        except Exception:
+            return
+        for t in stopped:
+            if t.get("status") in ("active", "waiting", "paused"):
+                continue
+            for f in t.get("files") or []:
+                p = f.get("path") or ""
+                if p and os.path.normpath(p) == norm_target:
+                    try:
+                        self.rpc.call("aria2.removeDownloadResult", t.get("gid"))
+                    except Exception:
+                        pass
+                    break
 
     def _resolve_quark_dir(self, path):
         fid = "0"
@@ -280,6 +299,7 @@ class WindowScheduler:
             os.makedirs(job["localDir"], exist_ok=True)
         except OSError:
             pass
+        self._clear_stopped_same_target(local_path)
         try:
             self.rpc.call("aria2.addUri", [raw],
                           {"dir": job["localDir"], "out": name, "continue": "true"})
@@ -406,7 +426,8 @@ class WindowScheduler:
             local = os.path.join(job["localDir"], item["name"])
             if self._local_done(local, item["size"]):
                 continue
-            self._enqueue(job, item["name"], local)
+            if self._enqueue(job, item["name"], local):
+                changed = True
 
         # 补位：只转存"放得下"的集
         items = self._share_items(job)
