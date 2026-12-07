@@ -293,7 +293,7 @@ def main():
     snap = aria.snapshot()
     print("  第 1 轮后:", {k: len(v) for k, v in snap.items()},
           "| 全局上限 =", aria.limit)
-    check(aria.limit == 3, "全局上限被自动调至 3（两厂商 + 默认分类）")
+    check(aria.limit == 1, "只有 1 个厂商有任务时，全局上限保持为 1（不为未使用的分类预占并发槽）")
     check(len(snap["active"]) == 1 and snap["active"][0] == "06.mkv", "只有 06.mkv 在下载")
     check(len(snap["paused"]) == 20, "其余 20 个任务被暂停排队")
     check(len(snap["waiting"]) == 0, "没有遗留的 waiting 任务（不会反复启动-暂停）")
@@ -312,17 +312,19 @@ def main():
     check(sum(1 for t in aria.tasks.values() if t["status"] == "active") == 1,
           "夸克分类仍只有 1 个任务在跑")
 
-    print("场景 4: 加入百度网盘任务 EP01 → 应与夸克并行下载")
+    print("场景 4: 加入百度网盘任务 EP01 → 全局上限动态 +1 至 2，与夸克并行下载")
     aria.add(BAIDU.format(n="01"))
     sched.poll(aria)
+    check(aria.limit == 2, "两厂商活跃，全局上限动态调整为 2")
     check(aria.state_of("EP01.mkv") == "active", "EP01.mkv 在下载")
     check(aria.state_of("07.mkv") == "active", "07.mkv 同时在下载（不同厂商互不阻塞）")
     check(sum(1 for t in aria.tasks.values() if t["status"] == "active") == 2,
           "全局并发 = 2，各厂商各 1 个")
 
-    print("场景 5: 再加百度 EP02 → 应立即被压回百度排队，不与 EP01 抢带宽")
+    print("场景 5: 再加百度 EP02 → 上限不增加（+0），立即被压回百度排队")
     aria.add(BAIDU.format(n="02"))
     sched.poll(aria)
+    check(aria.limit == 2, "同厂商加任务全局上限保持 2（+0）")
     check(aria.state_of("EP02.mkv") == "paused", "EP02.mkv 被暂停排队")
     check(aria.state_of("EP01.mkv") == "active", "EP01.mkv 保持下载")
     check(sum(1 for t in aria.tasks.values() if t["status"] == "active") == 2,
@@ -352,6 +354,85 @@ def main():
     print()
     scenario_legacy_state()
     print("\n乱序状态自愈场景通过 ✓")
+
+    print()
+    scenario_dynamic_global_limit()
+    print("\n动态全局并发防爆场景通过 ✓")
+
+
+def scenario_dynamic_global_limit():
+    """复现谷雨 30 集批量入队场景：全局上限按活跃分类动态收紧/放开，避免同厂商并发抢跑。"""
+    import os
+    if os.path.exists("sim_state.json"):
+        os.remove("sim_state.json")
+
+    # 模拟 aria2 原本开着全局=6，启动调度器后空闲时即收紧为 1
+    aria = MockAria2(limit=6)
+    cfg = {
+        "rpc": "mock", "secret": "x", "pollIntervalSec": 3,
+        "autoAdjustGlobalLimit": True, "defaultCategory": "默认", "defaultMaxConcurrent": 1,
+        "stateFile": "sim_state.json",
+        "categories": [
+            {"name": "夸克", "match": ["/d/夸克/"], "maxConcurrent": 1},
+            {"name": "百度网盘", "match": ["/d/百度网盘/"], "maxConcurrent": 1},
+            {"name": "阿里云", "match": ["/d/阿里云/"], "maxConcurrent": 1},
+        ],
+    }
+    sched = Scheduler(cfg, ".", dry_run=False, verbose=False)
+    sched.ensure_global_limit(aria)
+
+    print("场景 15: 初始全局=6 空闲跑一轮 → 收紧为 1")
+    sched.poll(aria)
+    check(aria.limit == 1, "空闲时全局上限收紧为 1")
+
+    print("场景 16: 分批加入 30 集阿里云任务（模拟分轮粘贴/入队）→ 全程只有 1 集在跑，绝不抢跑")
+    aliyun = alist_uri("阿里云", "S01E{n}.mkv")
+    max_active_aliyun = 0
+    for start in range(1, 31, 6):
+        for ep in range(start, min(start + 6, 31)):
+            aria.add(aliyun.format(n="%02d" % ep))
+            active_now = sum(1 for t in aria.tasks.values()
+                             if t["status"] == "active" and "%E9%98%BF%E9%87%8C%E4%BA%91" in t["uri"])
+            max_active_aliyun = max(max_active_aliyun, active_now)
+        sched.poll(aria)
+    check(max_active_aliyun == 1, "30 集入队全过程阿里云最大并发始终为 1（实测=%d）" % max_active_aliyun)
+    check(aria.limit == 1, "仅阿里云在跑时全局上限仍为 1")
+    check(aria.state_of("S01E01.mkv") == "active", "第 1 集正在下载")
+    check(len(aria.snapshot()["paused"]) == 29, "其余 29 集已暂停排队")
+
+    print("场景 17: 阿里云在跑时再加 5 个阿里云任务（同厂商）→ 上限保持 1(+0)，新任务零并发")
+    for ep in range(31, 36):
+        aria.add(aliyun.format(n="%02d" % ep))
+    check(sum(1 for t in aria.tasks.values() if t["status"] == "active") == 1,
+          "加入瞬间仍只有 1 个在跑（其余进 waiting）")
+    sched.poll(aria)
+    check(aria.limit == 1, "同厂商加任务全局上限保持 1(+0)")
+    check(len(aria.snapshot()["paused"]) == 34, "新增 5 个均被压入排队")
+
+    print("场景 18: 阿里云在跑时批量加入 5 个百度网盘任务（新厂商）→ 先暂停 2~5 再 +1 放行第 1 个")
+    for ep in range(1, 6):
+        aria.add(BAIDU.format(n="%02d" % ep))
+    # 在下次 poll 前，上限仍为 1 且被阿里云占满，百度 1~5 全部停在 waiting，一个都不抢跑
+    check(sum(1 for t in aria.tasks.values()
+              if t["status"] == "active" and "%E7%99%BE%E5%BA%A6" in t["uri"]) == 0,
+          "poll 前百度任务不抢跑")
+    sched.poll(aria)
+    check(aria.limit == 2, "poll 后先压住百度 02~05，再将全局上限调为 2(+1)")
+    check(aria.state_of("EP01.mkv") == "active", "仅百度 EP01 开始下载")
+    check(sum(1 for t in aria.tasks.values()
+              if t["status"] == "active" and "%E7%99%BE%E5%BA%A6" in t["uri"]) == 1,
+          "百度最多同时只有 1 个连接")
+
+    print("场景 19: 百度全部完成而阿里云仍在跑 → 全局上限自动回落到 1")
+    for ep in range(1, 6):
+        gid = [g for g, t in aria.tasks.items() if ("EP%02d.mkv" % ep) in t["uri"]][0]
+        aria.complete(gid)
+        sched.poll(aria)
+    check(aria.limit == 1, "百度全部完成后全局上限自动回落到 1")
+    check(aria.state_of("S01E01.mkv") == "active", "阿里云第 1 集不受影响")
+
+    if os.path.exists("sim_state.json"):
+        os.remove("sim_state.json")
 
 
 if __name__ == "__main__":

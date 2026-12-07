@@ -21,8 +21,9 @@ aria2-vendor-queue —— 按网盘厂商（Alist 挂载点）为 aria2 维护�
       4. 分类之间互不干扰 —— 夸克下载第一集的同时，百度网盘也可以下载自己的第一集。
 
 注意:
-    - 需要把 aria2 全局的 max-concurrent-downloads 调大到 >= 各分类并发上限之和，
-      脚本启动时会在 autoAdjustGlobalLimit=true 时自动完成。
+    - 开启 autoAdjustGlobalLimit=true（默认）时，调度器会按当前实际活跃/排队的分类动态调整
+      aria2 全局 max-concurrent-downloads（空闲/单厂商=1，多厂商并行时按需+1，上限为各分类并发之和），
+      避免批量添加同厂商任务时 aria2 在轮询间隔内同时启动多条连接打爆网盘限流。
     - 调度器管理的排队任务在 AriaNg 中会显示为"已暂停"（位于 已完成/已停止 列表），
       这是 aria2 的状态机制决定的，属于正常现象。
     - 手动暂停（非本脚本暂停）的任务永远不会被本脚本自动恢复。
@@ -223,6 +224,8 @@ class Scheduler:
         self.verbose = verbose
         self.rpc = None
         self.interval = float(cfg.get("pollIntervalSec", 3))
+        self._global_limit = None
+        self._limit_sync_ticks = 0
 
         # 分类匹配规则: [(name, [substring, ...])]
         self.matchers = []
@@ -369,24 +372,53 @@ class Scheduler:
         except Exception as e:
             log("保存状态文件失败: %s" % e)
 
-    # ---------- 启动检查 ----------
+    # ---------- 启动检查与动态全局并发 ----------
 
     def ensure_global_limit(self, rpc):
         need = max(1, self.needed_global_limit())
         cur = int(rpc.call("aria2.getGlobalOption").get("max-concurrent-downloads", "1"))
+        self._global_limit = cur
         auto = bool(self.cfg.get("autoAdjustGlobalLimit", True))
-        if cur >= need:
-            log("aria2 全局最大同时下载数=%d（需 >= %d），无需调整" % (cur, need))
-            return
         if not auto:
-            log("警告: aria2 全局最大同时下载数=%d，需 >= %d，但 autoAdjustGlobalLimit=false 未自动调整；"
-                "请在 AriaNg 中手动调大，否则各分类无法真正并行下载" % (cur, need))
+            if cur >= need:
+                log("aria2 全局最大同时下载数=%d（需 >= %d），无需调整" % (cur, need))
+            else:
+                log("警告: aria2 全局最大同时下载数=%d，需 >= %d，但 autoAdjustGlobalLimit=false 未自动调整；"
+                    "请在 AriaNg 中手动调大，否则各分类无法真正并行下载" % (cur, need))
             return
+        log("aria2 全局最大同时下载数当前=%d（上限=%d，将按活跃队列动态调整）" % (cur, need))
+
+    def _desired_global_limit(self, by_cat):
+        """当前实际需要的全局最大同时下载数：各活跃/排队分类 min(quota, 任务数) 之和，至少为 1。
+
+        不预先把空分类计入全局上限，避免空闲或仅部分厂商在跑时，批量添加同厂商任务在
+        轮询间隔内同时启动多条连接导致网盘返回异常小文件。
+        """
+        total = 0
+        for name, b in by_cat.items():
+            total += min(self.quota_of(name), len(b["running"]) + len(b["ours"]))
+        return max(1, total)
+
+    def _sync_global_limit(self, rpc, target):
+        """将 aria2 全局最大同时下载数动态对齐到 target（先暂停超额任务再放开上限）。"""
+        if not bool(self.cfg.get("autoAdjustGlobalLimit", True)):
+            return
+        self._limit_sync_ticks += 1
+        # 首次、目标变化、或每 20 轮（约 60s）核对一次真实值，防止手动改设置或 aria2 重启后漂移
+        if self._global_limit is None or target != self._global_limit or self._limit_sync_ticks >= 20:
+            self._limit_sync_ticks = 0
+            self._global_limit = int(
+                rpc.call("aria2.getGlobalOption").get("max-concurrent-downloads", "1"))
+        if self._global_limit == target:
+            return
+        cur = self._global_limit
         if self.dry_run:
-            log("[dry-run] aria2 全局最大同时下载数=%d，需要 >= %d，实际运行时将自动调整" % (cur, need))
-        else:
-            rpc.call("aria2.changeGlobalOption", {"max-concurrent-downloads": str(need)})
-            log("已将 aria2 全局最大同时下载数 %d -> %d" % (cur, need))
+            log("[dry-run] 将调整 aria2 全局最大同时下载数 %d -> %d（按当前活跃队列动态对齐）" % (cur, target))
+            self._global_limit = target
+            return
+        rpc.call("aria2.changeGlobalOption", {"max-concurrent-downloads": str(target)})
+        self._global_limit = target
+        log("已调整 aria2 全局最大同时下载数 %d -> %d（按当前活跃队列动态对齐）" % (cur, target))
 
     # ---------- 核心：每轮调度 ----------
 
@@ -496,11 +528,17 @@ class Scheduler:
                 # 超发：暂停"最新"的那些（保留按添加顺序最早的任务继续跑）
                 victims = [g for _, g in sorted(b["running"], reverse=True)[:len(b["running"]) - quota]]
                 for g in victims:
-                    self._do_pause(rpc, g)
+                    if self._do_pause(rpc, g):
+                        state_changed = True
             elif len(b["running"]) < quota and b["ours"]:
                 # 有空位：按队列顺序（seq 从小到大）恢复我们暂停的任务
                 for _, g in b["ours"][:quota - len(b["running"])]:
-                    self._do_unpause(rpc, g)
+                    if self._do_unpause(rpc, g):
+                        state_changed = True
+
+        # 6. 动态对齐 aria2 全局最大同时下载数（必须在暂停超额任务之后执行，
+        #    这样新厂商批量入队时，先压住多余任务、再+1放行其队首，绝不会并发抢跑）
+        self._sync_global_limit(rpc, self._desired_global_limit(by_cat))
 
         if state_changed:
             self._save_state()
@@ -509,13 +547,14 @@ class Scheduler:
         e = self.state["tasks"].get(gid)
         if self.dry_run:
             log("[dry-run] 将暂停任务 %s（超出分类并发上限）" % gid)
-            return
+            return False
         try:
             rpc.call("aria2.pause", gid)
             if e:
                 e["pausedByUs"] = True
                 e["starting"] = False
             log("已暂停任务 %s（超出分类并发上限）" % gid)
+            return bool(e)
         except Exception as ex:
             try:
                 rpc.call("aria2.forcePause", gid)
@@ -523,23 +562,27 @@ class Scheduler:
                     e["pausedByUs"] = True
                     e["starting"] = False
                 log("已强制暂停任务 %s" % gid)
+                return bool(e)
             except Exception as ex2:
                 log("暂停任务 %s 失败: %s / %s" % (gid, ex, ex2))
+                return False
 
     def _do_unpause(self, rpc, gid):
         e = self.state["tasks"].get(gid)
         if self.dry_run:
             log("[dry-run] 将恢复任务 %s（分类队列轮到它了）" % gid)
-            return
+            return False
         try:
             rpc.call("aria2.unpause", gid)
             if e:
                 e["pausedByUs"] = False
             log("已恢复任务 %s（分类队列轮到它了）" % gid)
+            return bool(e)
         except Exception as ex:
             if e:
                 e["pausedByUs"] = False
             log("恢复任务 %s 失败: %s" % (gid, ex))
+            return bool(e)
 
     # ---------- 主循环 ----------
 
