@@ -13,11 +13,14 @@ quark_window.py —— 夸克"转存窗口"调度器
     2. 转存：调夸克 API 把分享里的下一集转进 saveDir；
     3. 入队：让 Alist 刷新缓存 → 取 /d/ 直链 → aria2.addUri；
     4. 回收：本地文件大小 == 网盘文件大小（确认下完）→ 删除网盘文件释放配额；
-    5. 补位：回到第 1 步，直到分享里的集全部下完。
+    5. 补位：回到第 1 步，直到分享里的集全部下完；
+    6. 收尾：分享里的文件全部下完、saveDir 已清空 → 删掉空的 saveDir 目录，
+       并从 config.json 的 quark.jobs 里移除本任务（默认开启，removeJobOnDone=false 可关）。
 
 安全边界（重要）:
     - 只删除"本任务管理目录内"的文件，绝不跨越 saveDir / quarkDir；
     - 只有 本地存在 且 大小完全相等 且 不在 aria2 活跃队列 时才删；
+    - saveDir 目录只有在"完全为空"（没有文件、没有子目录）时才删；
     - 删除进夸克回收站，可恢复；
     - dryRun=true 时只打印不动手。
 """
@@ -37,7 +40,7 @@ def _natural_key(s):
 
 class WindowScheduler:
     def __init__(self, quark, alist, rpc, cfg, cfg_dir, dry_run=False, verbose=False,
-                 logger=None):
+                 logger=None, config_file=None):
         self.quark = quark
         self.alist = alist
         self.rpc = rpc
@@ -50,6 +53,7 @@ class WindowScheduler:
         self.reserve_bytes = int(float(cfg.get("reserveGB", 4)) * (1024 ** 3))
         self.max_saved = int(cfg.get("maxSavedEpisodes", 2))
         self.delete_after_done = bool(cfg.get("deleteAfterDone", True))
+        self.remove_job_on_done = bool(cfg.get("removeJobOnDone", True))
         self.max_retries = int(cfg.get("maxRetries", 6))
         self.mount_path = (cfg.get("alistMountPath") or "/夸克").rstrip("/")
         raw_jobs = list(cfg.get("jobs") or [])
@@ -68,6 +72,9 @@ class WindowScheduler:
         state_file = cfg.get("stateFile") or os.path.join(cfg_dir, "state", "quark-window.json")
         self.state_file = os.path.abspath(
             state_file if os.path.isabs(state_file) else os.path.join(cfg_dir, state_file))
+        # 收尾时要回写配置文件（移除已完成的任务），路径与启动时 -c 指定的一致
+        self.config_file = os.path.abspath(
+            config_file if config_file else os.path.join(cfg_dir, "config.json"))
         self.state = {"jobs": {}}
         self._load_state()
         self._stoken_cache = {}
@@ -96,8 +103,10 @@ class WindowScheduler:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.state, f, ensure_ascii=False, indent=1)
             os.replace(tmp, self.state_file)
+            return True
         except Exception as e:
             self.log("保存转存状态失败: %s" % e)
+            return False
 
     def _job_state(self, job):
         return self.state["jobs"].setdefault(job["name"], {"done": {}, "retry": {}})
@@ -257,6 +266,134 @@ class WindowScheduler:
         self.log("已释放配额：删除网盘文件 %s（%s）" % (name, self._gb(item["size"])))
         return True
 
+    # ---------- 收尾：整部剧下完后清空目录 + 移出配置 ----------
+
+    def _all_local_done(self, job, items):
+        """分享里匹配到的文件是否全部已在本地下完（不依赖 state 里的 done 记录）。"""
+        for it in items:
+            local = os.path.join(job["localDir"], it["name"])
+            if not self._local_done(local, it["size"]):
+                return False
+        return True
+
+    def _drop_job(self, name):
+        """把任务从本次运行的调度列表里摘掉。
+
+        all_jobs 里保留该任务：下游任务的 after 闸门还要靠它（以及 state 里的
+        completedAt）判断"上游已完成"，不必等下一季重启后才发现上游被删了。
+        """
+        self.jobs = [j for j in self.jobs if j.get("name") != name]
+
+    def _finish_job(self, job, total):
+        """整部剧下完后的收尾：删掉空的 saveDir 目录 + 从 config.json 移除该任务。
+
+        触发条件（由 _handle_share 判断）：分享里匹配到的文件全部本地下完，
+        且 saveDir 里已没有残留文件。完成标记先写进 state 再回写 config，
+        这样即使写配置失败/进程被杀，重启后也能认出"这单已经收尾过"，
+        不会把已经下完的剧重新转存一遍。
+        """
+        name = job.get("name", "?")
+        st = self._job_state(job)
+
+        if not st.get("completedAt"):
+            if self.dry_run:
+                self._log_throttled(
+                    "finish:" + name,
+                    "%s｜[dry-run] 将删除空的网盘目录 %s，并从 config.json 移除该任务"
+                    % (name, job["saveDir"]), ttl=3600)
+                return False
+            # 只删 saveDir 自身，而且必须完全为空（有文件/子目录一律不动）
+            try:
+                fid = self._resolve_quark_dir(job["saveDir"])
+            except RuntimeError:
+                fid = None  # 目录已经不在了，说明清空动作早已完成
+            if fid:
+                left = self.quark.list_dir(fid)
+                if left:
+                    self.log("%s｜网盘目录 %s 里还有 %d 项，暂不收尾"
+                             % (name, job["saveDir"], len(left)))
+                    return False
+                try:
+                    self.quark.delete([fid])
+                    self.log("%s｜已删除空的网盘目录 %s" % (name, job["saveDir"]))
+                except Exception as e:
+                    self.log("%s｜删除空的网盘目录 %s 失败（下轮重试）: %s"
+                             % (name, job["saveDir"], e))
+                    return False
+            st["completedAt"] = int(time.time())
+            if not self._save_state():
+                return False
+            self.log("%s｜分享里的 %d 个文件已全部下完，开始收尾" % (name, total))
+        # 首轮收尾和"上轮写配置失败"都走这里，_remove_job_from_config 是幂等的
+        if self.remove_job_on_done:
+            self._remove_job_from_config(job)
+        self._drop_job(name)
+        return True
+
+    def _remove_job_from_config(self, job):
+        """从 config.json 的 quark.jobs 里删掉本任务（原子写回，保留原文件属主/权限）。
+
+        幂等：配置里已经没有该任务时直接返回 False。同时清理其他任务 after 里对
+        本任务的引用 —— 本任务已完成并移出配置，重启后不该再等一个不存在的上游。
+        """
+        name = job.get("name")
+        path = self.config_file
+        if not name or not path or not os.path.exists(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            self.log("读取 %s 失败，无法移除任务 %s: %s" % (path, name, e))
+            return False
+        quark = data.get("quark")
+        if not isinstance(quark, dict) or not isinstance(quark.get("jobs"), list):
+            return False
+        jobs = quark["jobs"]
+        kept = [j for j in jobs if j.get("name") != name]
+        if len(kept) == len(jobs):
+            return False
+        for j in kept:
+            a = j.get("after")
+            if isinstance(a, str) and a == name:
+                j.pop("after", None)
+            elif isinstance(a, list) and name in a:
+                rest = [x for x in a if x != name]
+                if rest:
+                    j["after"] = rest
+                else:
+                    j.pop("after", None)
+            else:
+                continue
+            self.log("配置维护：%s 的 after 引用 %s 已移除（上游已完成）"
+                     % (j.get("name"), name))
+        quark["jobs"] = kept
+        data["quark"] = quark
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            try:  # 尽量保持原文件的属主/权限（容器里通常是 root 写的）
+                orig = os.stat(path)
+                os.chmod(tmp, orig.st_mode & 0o7777)
+                try:
+                    os.chown(tmp, orig.st_uid, orig.st_gid)
+                except (OSError, AttributeError):
+                    pass
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except Exception as e:
+            self.log("写回 %s 失败（任务 %s 仍在配置里，下轮重试）: %s" % (path, name, e))
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return False
+        self.log("%s｜已从 %s 的 quark.jobs 中移除" % (name, os.path.basename(path)))
+        return True
+
     # ---------- 入队 ----------
 
     @staticmethod
@@ -363,7 +500,13 @@ class WindowScheduler:
         以“本地文件完整”而不是 state 里的 done 记录判断，这样 deleteAfterDone=false、
         换过 state 文件、或上游被 enabled=false 禁用时都不会误判。分享清单有
         shareCacheSec 缓存，重复调用开销可接受。
+
+        任务完成收尾后会从 config.json 移除，此时 all_jobs 里已经查不到它；
+        state 里的 completedAt 就是"上游已完成"的持久记录。
         """
+        st = (self.state.get("jobs") or {}).get(name) or {}
+        if st.get("completedAt"):
+            return "done", 0, 0
         up = self.all_jobs.get(name)
         if up is None:
             return "missing", 0, 0
@@ -471,6 +614,10 @@ class WindowScheduler:
                     break
             budget -= item["size"]
             slots -= 1
+
+        # 整部剧下完：分享里的文件全部本地下完，且网盘目录已清空 → 删空目录 + 从 config 移除
+        if not remain and self._all_local_done(job, items):
+            self._finish_job(job, len(items))
         return changed
 
     def _handle_reclaim(self, job, inflight):
@@ -494,7 +641,8 @@ class WindowScheduler:
     def tick(self):
         inflight = self._inflight()
         changed = False
-        for job in self.jobs:
+        # 收尾会把已完成的任务从 self.jobs 里摘掉，迭代副本避免漏跑其余任务
+        for job in list(self.jobs):
             name = job.get("name", "?")
             try:
                 ok, why = self._gate(job)

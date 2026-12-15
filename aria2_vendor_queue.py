@@ -623,7 +623,7 @@ def _check_quark_cookie(quark, wlog):
     return True
 
 
-def build_window(cfg, cfg_dir, rpc, dry_run, verbose):
+def build_window(cfg, cfg_dir, rpc, dry_run, verbose, config_file=None):
     """按 config.quark 构造转存窗口调度器；未启用或拿不到 cookie 时返回 None。
 
     cookie 来源优先级：
@@ -685,7 +685,8 @@ def build_window(cfg, cfg_dir, rpc, dry_run, verbose):
             wlog.info("夸克 cookie 不可用，本轮不启动转存窗口调度（修好 cookie 后重启即可）")
             return None
         return WindowScheduler(quark, alist, rpc, qcfg, cfg_dir,
-                               dry_run=dry_run, verbose=verbose, logger=wlog.info)
+                               dry_run=dry_run, verbose=verbose, logger=wlog.info,
+                               config_file=config_file)
     except Exception as e:
         wlog.info("转存窗口调度器初始化失败，本次只跑队列调度: %s" % e)
         return None
@@ -728,7 +729,7 @@ def main():
            int(cfg.get("logRetentionDays", DEFAULT_LOG_RETENTION_DAYS))))
 
     window = build_window(cfg, os.path.dirname(os.path.abspath(cfg_path)), rpc,
-                          args.dry_run, args.verbose)
+                          args.dry_run, args.verbose, config_file=cfg_path)
 
     if args.pipeline_only:
         if window is None:

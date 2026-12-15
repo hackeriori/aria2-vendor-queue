@@ -123,7 +123,8 @@ Alist 里删旧的腾空间 → Windows 浏览器打开分享链接保存 3 集
 1. **回收**：本地已下完的集 → 从夸克删除，释放配额；
 2. **入队**：网盘里有、本地没下完、aria2 里没有在跑 → 取 Alist 直链 → `aria2.addUri`；
 3. **补位**：算剩余容量，只转存"放得下"的下一集（留 `reserveGB` 余量）；
-4. 重复，直到分享里的集全部下完。
+4. 重复，直到分享里的集全部下完；
+5. **收尾**：全部下完且网盘目录清空 → 删掉空的 `saveDir`，并从 `config.json` 移除该任务。
 
 两个任务类型：
 
@@ -170,6 +171,7 @@ Alist 里删旧的腾空间 → Windows 浏览器打开分享链接保存 3 集
   "reserveGB": 4,
   "maxSavedEpisodes": 2,
   "deleteAfterDone": true,
+  "removeJobOnDone": true,
   "alistMountPath": "/夸克",
   "alist": { "baseUrl": "http://<alist 服务名>:5244", "username": "<管理员账号>", "password": "<密码>" },
   "jobs": [
@@ -191,6 +193,7 @@ Alist 里删旧的腾空间 → Windows 浏览器打开分享链接保存 3 集
 | `reserveGB` | 预留空间，避免把配额吃满导致转存失败（默认 4） |
 | `maxSavedEpisodes` | 同时留在网盘里"未下完"的集数上限，即窗口大小（默认 2：1 集在下载 + 1 集预存） |
 | `deleteAfterDone` | 下完是否自动删网盘文件（关掉就只下载不清理） |
+| `removeJobOnDone` | 默认 `true`：整部剧全部下完、`saveDir` 已清空后，删掉空的 `saveDir` 目录，并把该任务从 `config.json` 的 `quark.jobs` 移除（同时清理其他任务 `after` 里对它的引用）。`false` 则只删空目录、配置项保留空转 |
 | `alist.*` | 取 `/d/` 直链必须登录 Alist（签名只能由 Alist 生成）。**`cookieFromAlist=true` 时这个账号必须是 Alist 管理员**（读存储配置需要管理权限）；只有想用普通只读账号时才关掉它、在本地填 cookie |
 | `jobs[].include` | 匹配分享内路径的子串，用来挑季/子目录（写 `S2` 只会匹配到含 `S2` 的目录） |
 | `jobs[].saveDir` | 转到夸克里的哪个目录（自动创建），每个任务用自己的目录，便于回收时精确控制范围 |
@@ -311,9 +314,13 @@ docker exec -w /app aria2-vendor-queue \
 `state/quark-window.json` 按任务名记录"已下完并已删"的清单，所以同一个任务重启后不会重复转存；
 **改任务名等于换了一个新任务**，该剧会从头再转一遍——改名时记得同步改 `name` 之外的状态，或直接接受重来。
 
-**任务不会被自动删除**：程序只读 `config.json`，从不回写。一季下完后那个任务对象会一直留在配置里
-空转（每轮列一次分享、什么都不做，日志已改成每小时才提一次）。留着无害，想清爽就把 `enabled`
-改 `false`——`state` 里的完成记录不受影响，改回来能接着上次的进度。
+**整部下完会自动收尾**：分享里匹配到的文件全部本地下完、`saveDir` 里也确认没有残留后，调度器会
+删掉空的 `saveDir` 目录（例如 `_pipe/知否知否-4K`，只删这一层空目录，不碰 `_pipe` 本身），
+再把这个任务从 `config.json` 的 `quark.jobs` 里移除——之后新剧的任务不会受它影响。
+顺带会清掉其他任务 `after` 里对它的引用（上游已完成并移出配置，重启后不该再等一个不存在的上游）。
+`state/quark-window.json` 里保留一条 `completedAt` 记录：同名任务再配回来时不会重复转存，
+下游 `after` 也靠它认出"上游已完成"。不想自动移除（比如想保留任务配置做模板）就把
+`removeJobOnDone` 设成 `false`，此时只删空目录、任务留在配置里空转（日志已改成每小时才提一次）。
 
 ### 验证与观察
 
